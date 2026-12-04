@@ -29,6 +29,8 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_MODEL
+        value: "gemini-2.5-flash"
       - key: ZAPIER_WEBHOOK_URL
         sync: false
       - key: CRM_WEBHOOK_URL
@@ -49,6 +51,5 @@ services:
         value: "INFO"
       - key: REPLY_POLL_INTERVAL_MINUTES
         value: "5"
-
-
-
+      - key: ENRICH_RATE_LIMIT
+        value: "10/minute"

@@ -1,16 +1,13 @@
 #!/bin/sh
-# Run database migrations
+# Single-container entrypoint (used on Render's free tier).
+# Locally, docker-compose runs web / worker / beat as separate services instead.
+set -e
+
 echo "Running database migrations..."
 alembic upgrade head
 
-# Start Celery Worker in the background
-echo "Starting Celery worker..."
-celery -A app.worker.celery_app worker --loglevel=info &
+echo "Starting Celery worker with embedded beat scheduler..."
+celery -A app.worker.celery_app worker --beat --schedule /tmp/celerybeat-schedule --loglevel=info --concurrency=2 &
 
-# Start Celery Beat in the background
-echo "Starting Celery beat..."
-celery -A app.worker.celery_app beat --loglevel=info &
-
-# Start uvicorn as the foreground process
-echo "Starting uvicorn server..."
-exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+echo "Starting API server..."
+exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}"

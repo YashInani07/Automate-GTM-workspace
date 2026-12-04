@@ -3,15 +3,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List
 from datetime import datetime, timezone
 
-from app.core.database import get_db
-from app.core.config import settings
-from app.worker.celery_app import celery_app
-from app.services.sequence_engine import sequence_engine
-from app.models.outreach_message import OutreachMessage
-from app.models.sequence_enrollment import SequenceEnrollment
 import app.crud as crud
 import app.schemas as schemas
-from sqlalchemy.future import select
+from app.core.database import SessionLocal, get_db
+from app.models.sequence_enrollment import SequenceEnrollment
+from app.services.sequence_engine import EXECUTABLE_STATUSES, close_enrollment, dispatch, sequence_engine
 
 router = APIRouter()
 companies_router = APIRouter()
@@ -96,133 +92,76 @@ async def list_company_enrollments_endpoint(
 
 # -------------------- ENROLLMENT ACTIONS --------------------
 
-@enrollments_router.post("/{enrollment_id}/pause", response_model=schemas.EnrollmentResponse)
-async def pause_enrollment_endpoint(
-    enrollment_id: int, db: AsyncSession = Depends(get_db)
-):
+async def _get_enrollment_or_404(db: AsyncSession, enrollment_id: int) -> SequenceEnrollment:
     enrollment = await crud.get_enrollment(db, enrollment_id)
     if not enrollment:
         raise HTTPException(status_code=404, detail="Enrollment not found")
-    
-    updated = await crud.update_enrollment_status(db, enrollment_id, "paused")
-    
-    # Cancel pending scheduled messages
-    for msg in enrollment.messages:
-        if msg.status == "scheduled":
-            msg.status = "cancelled"
-            db.add(msg)
-            if msg.celery_task_id:
-                try:
-                    celery_app.control.revoke(msg.celery_task_id, terminate=True)
-                except Exception as e:
-                    # Ignore or log warning if Celery not fully running
-                    pass
-                
-    await crud.create_audit_log(db, enrollment.company_id, "sequence_paused", "success", {
-        "enrollment_id": enrollment.id
-    })
+    return enrollment
+
+
+@enrollments_router.post("/{enrollment_id}/pause", response_model=schemas.EnrollmentResponse)
+async def pause_enrollment_endpoint(enrollment_id: int, db: AsyncSession = Depends(get_db)):
+    enrollment = await _get_enrollment_or_404(db, enrollment_id)
+    if enrollment.status != "active":
+        raise HTTPException(status_code=400, detail="Only active enrollments can be paused")
+    await close_enrollment(db, enrollment, "paused", "sequence_paused")
     await db.commit()
-    await db.refresh(updated)
-    return updated
+    return await crud.get_enrollment(db, enrollment_id)
 
 
 @enrollments_router.post("/{enrollment_id}/resume", response_model=schemas.EnrollmentResponse)
-async def resume_enrollment_endpoint(
-    enrollment_id: int, db: AsyncSession = Depends(get_db)
-):
-    enrollment = await crud.get_enrollment(db, enrollment_id)
-    if not enrollment:
-        raise HTTPException(status_code=404, detail="Enrollment not found")
+async def resume_enrollment_endpoint(enrollment_id: int, db: AsyncSession = Depends(get_db)):
+    enrollment = await _get_enrollment_or_404(db, enrollment_id)
     if enrollment.status != "paused":
         raise HTTPException(status_code=400, detail="Only paused enrollments can be resumed")
 
     enrollment.status = "active"
     db.add(enrollment)
 
-    # Reschedule the current step if it was paused/cancelled/drafted
-    msg_result = await db.execute(
-        select(OutreachMessage)
-        .where(OutreachMessage.enrollment_id == enrollment_id)
-        .where(OutreachMessage.step_number == enrollment.current_step)
-    )
-    msg = msg_result.scalars().first()
-
-    if msg and msg.status in ("cancelled", "scheduled", "failed", "draft"):
-        msg.status = "scheduled"
-        msg.scheduled_at = datetime.now(timezone.utc)
-        try:
-            task = celery_app.send_task(
-                "app.worker.tasks.execute_outreach_step",
-                args=[msg.id]
-            )
-            msg.celery_task_id = task.id
-        except Exception:
-            pass
-        db.add(msg)
+    # Re-arm the current step if it never went out; otherwise move on to the next step.
+    current = next((m for m in enrollment.messages if m.step_number == enrollment.current_step), None)
+    if current and current.status in ("cancelled", "scheduled", "failed", "draft"):
+        current.status = "scheduled"
+        current.scheduled_at = datetime.now(timezone.utc)
+        await db.commit()
+        dispatch(current)
         await crud.create_audit_log(db, enrollment.company_id, "sequence_resumed", "success", {
-            "enrollment_id": enrollment.id,
-            "rescheduled_message_id": msg.id
+            "enrollment_id": enrollment.id, "rescheduled_message_id": current.id,
         })
     else:
         await crud.create_audit_log(db, enrollment.company_id, "sequence_resumed", "success", {
-            "enrollment_id": enrollment.id
+            "enrollment_id": enrollment.id,
         })
         await sequence_engine.schedule_next_step(db, enrollment_id)
 
     await db.commit()
-    await db.refresh(enrollment)
-    return enrollment
+    return await crud.get_enrollment(db, enrollment_id)
 
 
 @enrollments_router.post("/{enrollment_id}/cancel", response_model=schemas.EnrollmentResponse)
-async def cancel_enrollment_endpoint(
-    enrollment_id: int, db: AsyncSession = Depends(get_db)
-):
-    enrollment = await crud.get_enrollment(db, enrollment_id)
-    if not enrollment:
-        raise HTTPException(status_code=404, detail="Enrollment not found")
-    
-    updated = await crud.update_enrollment_status(db, enrollment_id, "cancelled")
-    
-    # Cancel pending scheduled messages
-    for msg in enrollment.messages:
-        if msg.status == "scheduled":
-            msg.status = "cancelled"
-            db.add(msg)
-            if msg.celery_task_id:
-                try:
-                    celery_app.control.revoke(msg.celery_task_id, terminate=True)
-                except Exception:
-                    pass
-                
-    await crud.create_audit_log(db, enrollment.company_id, "sequence_cancelled", "success", {
-        "enrollment_id": enrollment.id
-    })
+async def cancel_enrollment_endpoint(enrollment_id: int, db: AsyncSession = Depends(get_db)):
+    enrollment = await _get_enrollment_or_404(db, enrollment_id)
+    await close_enrollment(db, enrollment, "cancelled", "sequence_cancelled", {"reason": "Cancelled by user"})
     await db.commit()
-    await db.refresh(updated)
-    return updated
+    return await crud.get_enrollment(db, enrollment_id)
 
 
 # -------------------- MESSAGE ACTIONS --------------------
 
 @messages_router.post("/{message_id}/send", response_model=schemas.OutreachMessageResponse)
-async def send_message_endpoint(
-    message_id: int, db: AsyncSession = Depends(get_db)
-):
+async def send_message_endpoint(message_id: int, db: AsyncSession = Depends(get_db)):
+    """Manually send a drafted/failed step now (human-in-the-loop approval)."""
     message = await crud.get_outreach_message(db, message_id)
     if not message:
         raise HTTPException(status_code=404, detail="Message not found")
-    
-    # We will trigger the execution step with manual override
-    await db.commit()
-    
-    try:
-        await sequence_engine.execute_step(message_id, manual_send=True)
-        # Fetch updated message from db
-        async with get_db() as new_db:
-            updated = await crud.get_outreach_message(new_db, message_id)
-            if not updated:
-                raise HTTPException(status_code=404, detail="Message not found after send")
-            return updated
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    if message.status not in EXECUTABLE_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Message is '{message.status}' and cannot be sent")
+
+    await sequence_engine.execute_step(message_id, manual_send=True)
+
+    # execute_step uses its own session; read the result fresh.
+    async with SessionLocal() as fresh:
+        updated = await crud.get_outreach_message(fresh, message_id)
+    if updated.status == "failed":
+        raise HTTPException(status_code=502, detail=updated.error_message or "Send failed")
+    return updated

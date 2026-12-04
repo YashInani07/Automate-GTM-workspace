@@ -15,6 +15,7 @@ from app.schemas.sequence import SequenceCreate, SequenceUpdate
 async def get_sequence(db: AsyncSession, sequence_id: int) -> Optional[OutreachSequence]:
     result = await db.execute(
         select(OutreachSequence)
+        .execution_options(populate_existing=True)
         .where(OutreachSequence.id == sequence_id)
         .options(selectinload(OutreachSequence.steps))
     )
@@ -24,6 +25,7 @@ async def get_sequence(db: AsyncSession, sequence_id: int) -> Optional[OutreachS
 async def get_sequences(db: AsyncSession, skip: int = 0, limit: int = 100) -> List[OutreachSequence]:
     result = await db.execute(
         select(OutreachSequence)
+        .execution_options(populate_existing=True)
         .options(selectinload(OutreachSequence.steps))
         .offset(skip)
         .limit(limit)
@@ -31,68 +33,43 @@ async def get_sequences(db: AsyncSession, skip: int = 0, limit: int = 100) -> Li
     return result.scalars().all()
 
 
-async def create_sequence(db: AsyncSession, obj_in: SequenceCreate) -> OutreachSequence:
-    db_obj = OutreachSequence(
-        name=obj_in.name,
-        description=obj_in.description,
-        default_objective=obj_in.default_objective,
-        is_active=obj_in.is_active
-    )
-    db.add(db_obj)
-    await db.commit()
-    await db.refresh(db_obj)
+def _build_steps(sequence_id: int, steps) -> List[SequenceStep]:
+    return [
+        SequenceStep(sequence_id=sequence_id, **(step if isinstance(step, dict) else step.model_dump()))
+        for step in steps
+    ]
 
-    for step_in in obj_in.steps:
-        db_step = SequenceStep(
-            sequence_id=db_obj.id,
-            step_number=step_in.step_number,
-            delay_days=step_in.delay_days,
-            channel=step_in.channel,
-            prompt_template=step_in.prompt_template,
-            auto_send=step_in.auto_send
-        )
-        db.add(db_step)
+
+async def create_sequence(db: AsyncSession, obj_in: SequenceCreate) -> OutreachSequence:
+    data = obj_in.model_dump(exclude={"steps"})
+    db_obj = OutreachSequence(**data)
+    db.add(db_obj)
+    await db.flush()  # assigns db_obj.id without committing
+    db.add_all(_build_steps(db_obj.id, obj_in.steps))
     await db.commit()
-    await db.refresh(db_obj)
-    return db_obj
+    # Re-query with steps eagerly loaded; returning db_obj would trigger an
+    # async lazy-load (MissingGreenlet) during response serialization.
+    return await get_sequence(db, db_obj.id)
 
 
 async def update_sequence(db: AsyncSession, sequence_id: int, obj_in: SequenceUpdate) -> Optional[OutreachSequence]:
     db_obj = await get_sequence(db, sequence_id)
     if not db_obj:
         return None
-    
+
     update_data = obj_in.model_dump(exclude_unset=True)
     steps_data = update_data.pop("steps", None)
-    
     for field, value in update_data.items():
         setattr(db_obj, field, value)
-    db.add(db_obj)
-    
+
     if steps_data is not None:
-        # Load and delete existing steps
-        existing_steps_result = await db.execute(
-            select(SequenceStep).where(SequenceStep.sequence_id == sequence_id)
-        )
-        existing_steps = existing_steps_result.scalars().all()
-        for step in existing_steps:
+        for step in list(db_obj.steps):
             await db.delete(step)
-        
-        # Add new steps
-        for step_in in steps_data:
-            db_step = SequenceStep(
-                sequence_id=db_obj.id,
-                step_number=step_in.step_number if hasattr(step_in, "step_number") else step_in["step_number"],
-                delay_days=step_in.delay_days if hasattr(step_in, "delay_days") else step_in["delay_days"],
-                channel=step_in.channel if hasattr(step_in, "channel") else step_in["channel"],
-                prompt_template=step_in.prompt_template if hasattr(step_in, "prompt_template") else step_in["prompt_template"],
-                auto_send=step_in.auto_send if hasattr(step_in, "auto_send") else step_in["auto_send"]
-            )
-            db.add(db_step)
-            
+        await db.flush()
+        db.add_all(_build_steps(sequence_id, steps_data))
+
     await db.commit()
-    await db.refresh(db_obj)
-    return db_obj
+    return await get_sequence(db, sequence_id)
 
 
 async def delete_sequence(db: AsyncSession, sequence_id: int) -> bool:
@@ -107,6 +84,7 @@ async def delete_sequence(db: AsyncSession, sequence_id: int) -> bool:
 async def get_enrollment(db: AsyncSession, enrollment_id: int) -> Optional[SequenceEnrollment]:
     result = await db.execute(
         select(SequenceEnrollment)
+        .execution_options(populate_existing=True)
         .where(SequenceEnrollment.id == enrollment_id)
         .options(
             selectinload(SequenceEnrollment.messages),
@@ -119,6 +97,7 @@ async def get_enrollment(db: AsyncSession, enrollment_id: int) -> Optional[Seque
 async def get_enrollments_by_company(db: AsyncSession, company_id: int) -> List[SequenceEnrollment]:
     result = await db.execute(
         select(SequenceEnrollment)
+        .execution_options(populate_existing=True)
         .where(SequenceEnrollment.company_id == company_id)
         .options(
             selectinload(SequenceEnrollment.messages),
@@ -132,6 +111,7 @@ async def get_enrollments_by_company(db: AsyncSession, company_id: int) -> List[
 async def get_active_enrollment_by_company(db: AsyncSession, company_id: int) -> Optional[SequenceEnrollment]:
     result = await db.execute(
         select(SequenceEnrollment)
+        .execution_options(populate_existing=True)
         .where(SequenceEnrollment.company_id == company_id)
         .where(SequenceEnrollment.status == "active")
         .options(
@@ -170,6 +150,7 @@ async def update_enrollment_status(db: AsyncSession, enrollment_id: int, status:
 async def get_outreach_message(db: AsyncSession, message_id: int) -> Optional[OutreachMessage]:
     result = await db.execute(
         select(OutreachMessage)
+        .execution_options(populate_existing=True)
         .where(OutreachMessage.id == message_id)
         .options(selectinload(OutreachMessage.step))
     )

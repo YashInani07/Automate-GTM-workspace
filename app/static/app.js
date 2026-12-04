@@ -25,35 +25,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
 });
 
-// Helper to get company brand color and logo favicon
+// Deterministic accent color + favicon for a company domain
 function getCompanyStyles(domain) {
     const d = domain.toLowerCase();
-    
-    // Default fallback styles
-    let color = "#71717a"; // Neutral zinc grey
-    let logoUrl = `https://www.google.com/s2/favicons?sz=64&domain=${domain}`;
-    
-    if (d.includes("stripe")) {
-        color = "#635bff"; // Stripe Violet
-    } else if (d.includes("razorpay")) {
-        color = "#0b72e7"; // Razorpay Blue
-    } else if (d.includes("google")) {
-        color = "#ea4335"; // Google Red
-    } else if (d.includes("github")) {
-        color = "#24292e"; // GitHub Charcoal
-    } else if (d.includes("apple")) {
-        color = "#1c1c1e"; // Apple black
-    } else {
-        // Deterministic brand color generator based on domain string hash
-        let hash = 0;
-        for (let i = 0; i < d.length; i++) {
-            hash = d.charCodeAt(i) + ((hash << 5) - hash);
-        }
-        const hue = Math.abs(hash) % 360;
-        color = `hsl(${hue}, 60%, 40%)`;
+    let hash = 0;
+    for (let i = 0; i < d.length; i++) {
+        hash = d.charCodeAt(i) + ((hash << 5) - hash);
     }
-    
-    return { color, logoUrl };
+    return {
+        color: `hsl(${Math.abs(hash) % 360}, 60%, 40%)`,
+        logoUrl: `https://www.google.com/s2/favicons?sz=64&domain=${encodeURIComponent(domain)}`
+    };
 }
 
 // Fetch all registered companies
@@ -451,38 +433,30 @@ function copyEmailToClipboard() {
 // Send current draft via Gmail SMTP
 async function sendEmailViaGmail() {
     if (!selectedCompanyId) return;
-    
+
     const sendBtn = document.getElementById("btn-send-email");
+    const reset = () => { sendBtn.disabled = false; sendBtn.textContent = "Send via Gmail"; };
     sendBtn.disabled = true;
     sendBtn.textContent = "Sending...";
-    
+
     try {
-        // Trigger direct pipeline with draft_only=false
-        const companySelect = document.getElementById("pipeline-company-select");
-        const objectiveInput = document.getElementById("outreach-objective");
-        const connectorSelect = document.getElementById("pipeline-connector");
-        
-        const response = await fetch(`/api/v1/companies/${selectedCompanyId}/enrich?connector=${connectorSelect.value}`, {
+        // Sends the exact draft shown on screen (no re-scrape / re-generation).
+        const response = await fetch(`/api/v1/companies/${selectedCompanyId}/send-draft`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                draft_only: false,
-                outreach_objective: objectiveInput.value || "Introduce our solutions"
-            })
+            body: JSON.stringify({})
         });
-        
         if (response.ok) {
-            // Poll logs to show dispatch status
+            sendBtn.textContent = "Sent ✓";
             startPollingLogs(selectedCompanyId);
         } else {
-            alert("Failed to initiate SMTP delivery.");
-            sendBtn.disabled = false;
-            sendBtn.textContent = "Send via Gmail";
+            const err = await response.json().catch(() => ({}));
+            alert("Send failed: " + (err.detail || "Server error"));
+            reset();
         }
     } catch (err) {
         console.error(err);
-        sendBtn.disabled = false;
-        sendBtn.textContent = "Send via Gmail";
+        reset();
     }
 }
 
