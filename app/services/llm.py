@@ -1,252 +1,184 @@
+"""Gemini-backed generation: company analysis, cold emails and follow-ups.
+
+Every call goes through `_generate_json`, which:
+  * uses the google-genai SDK's native async client (non-blocking),
+  * forces JSON output via `response_mime_type`,
+  * retries with exponential backoff (tenacity).
+"""
+
 import json
 import logging
-import asyncio
-from functools import partial
-import google.generativeai as genai
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from typing import Dict, List, Optional
+
+from google import genai
+from google.genai import types
+from tenacity import retry, stop_after_attempt, wait_exponential
+
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Configure Gemini API
-genai.configure(api_key=settings.GEMINI_API_KEY)
+CITATION_RULES = """
+CITATION RULES:
+- Context sources are labelled [Source #0], [Source #1], ...
+- Add inline citations like [0] or [1] next to facts drawn from a source.
+- Only cite indexes that exist in the source mapping table.
+"""
+
+JSON_ONLY = "Return ONLY a valid JSON object with exactly this structure (no markdown fences, no commentary):"
+
+EMAIL_RULES = """
+- Subject: specific, relevant and professional.
+- Body: under {max_words} words, conversational, tied to a concrete pain point or signal; not generic or salesy.
+- CTA: clear, low-friction and open-ended.
+- No placeholders such as [My Name] or [Your Company]; use a generic professional sign-off.
+"""
+
+
+def parse_llm_json(text: str) -> dict:
+    """Parse model output as JSON, tolerating stray ```json fences."""
+    text = (text or "").strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        cleaned = text.replace("```json", "").replace("```", "").strip()
+        return json.loads(cleaned)
+
+
+def format_bibliography(sources_mapping: Optional[Dict[str, str]], title: str = "Sources") -> str:
+    if not sources_mapping:
+        return ""
+    lines = "\n".join(f"[{k}] {v}" for k, v in sources_mapping.items())
+    return f"\n\n{title}:\n{lines}"
+
 
 class LLMService:
-    def __init__(self):
-        self.model = genai.GenerativeModel("gemini-2.5-flash")
+    def __init__(self, api_key: str = settings.GEMINI_API_KEY, model: str = settings.GEMINI_MODEL):
+        self.client = genai.Client(api_key=api_key)
+        self.model = model
+        self.config = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4)
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        reraise=True
-    )
-    async def analyze_company_profile(self, profile: dict) -> dict:
-        """Analyzes a company profile using Gemini to extract summary, pain points,
-        buying signals, and outreach context.
-        """
-        logger.info(f"Triggering Gemini analysis for company: {profile.get('company')}")
-        sources_mapping = profile.get("sources_mapping", {})
-        
-        prompt = f"""
-        You are an expert sales analyst. Analyze the following company profile data:
-        
-        Company Name: {profile.get('company')}
-        Description: {profile.get('description')}
-        Industry: {profile.get('industry')}
-        Products/Features: {profile.get('products')}
-        Recent News/Blogs: {profile.get('recent_news')}
-        
-        Source URLs mapping table: {sources_mapping}
-        
-        Generate:
-        1. A concise, professional company summary (2-3 sentences).
-        2. 3-5 specific, realistic business pain points this company likely faces based on their profile.
-        3. 2-3 realistic buying signals (e.g. hiring, expanding, launching products, tech stack indicators) shown by this company.
-        4. A personalized outreach context (why we should reach out to them now, and what angle to use).
-        
-        CRITICAL CITATION RULES:
-        - In the description above, sources are labeled as [Source #0], [Source #1], etc.
-        - You MUST add inline citations like [0], [1], next to facts in the summary, pain points, or buying signals.
-        - Only cite source indexes that exist in the mapping table.
-        
-        Return ONLY a valid JSON object matching the following structure. Do not include markdown code fences (like ```json), styling, or extra commentary.
-        
-        {{
-            "summary": "company summary string containing inline citation numbers (e.g. [1])",
-            "pain_points": ["pain point 1 [0]", "pain point 2 [1]"],
-            "buying_signals": ["buying signal 1 [1]"],
-            "outreach_context": "outreach context string with inline citations"
-        }}
-        """
-        
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(
-            None,
-            partial(
-                self.model.generate_content,
-                prompt,
-                generation_config={"response_mime_type": "application/json"}
-            )
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10), reraise=True)
+    async def _generate_json(self, prompt: str) -> dict:
+        response = await self.client.aio.models.generate_content(
+            model=self.model, contents=prompt, config=self.config
         )
-        
-        logger.info(f"Gemini analysis completed for: {profile.get('company')}")
-        result_text = response.text.strip()
-        
-        try:
-            res = json.loads(result_text)
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse Gemini JSON output: {result_text}. Error: {e}")
-            cleaned = result_text.replace("```json", "").replace("```", "").strip()
-            res = json.loads(cleaned)
+        return parse_llm_json(response.text)
 
-        # Append bibliography to outreach_context
-        if sources_mapping:
-            bib = "\n\nSources Cited:\n" + "\n".join([f"[{k}] {v}" for k, v in sources_mapping.items()])
-            res["outreach_context"] = (res.get("outreach_context", "") or "") + bib
-            
-        return res
+    async def analyze_company_profile(self, profile: dict) -> dict:
+        logger.info("Gemini analysis for %s", profile.get("company"))
+        sources = profile.get("sources_mapping", {})
+        prompt = f"""
+You are an expert B2B sales analyst. Analyze this company:
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        reraise=True
-    )
+Company: {profile.get('company')}
+Industry: {profile.get('industry')}
+Products/Features: {profile.get('products')}
+Recent News/Blogs: {profile.get('recent_news')}
+Content:
+{profile.get('description')}
+
+Source mapping table: {sources}
+
+Produce:
+1. A concise company summary (2-3 sentences).
+2. 3-5 specific, realistic business pain points.
+3. 2-3 buying signals (hiring, expansion, launches, tech-stack hints).
+4. Outreach context: why reach out now and which angle to use.
+{CITATION_RULES}
+{JSON_ONLY}
+{{"summary": "...", "pain_points": ["..."], "buying_signals": ["..."], "outreach_context": "..."}}
+"""
+        result = await self._generate_json(prompt)
+        result["outreach_context"] = (result.get("outreach_context") or "") + format_bibliography(
+            sources, "Sources Cited"
+        )
+        return result
+
     async def generate_cold_email(
         self,
         company_name: str,
         summary: str,
-        pain_points: list,
-        buying_signals: list,
-        products: list,
-        recent_news: list,
+        pain_points: List[str],
+        buying_signals: List[str],
+        products: List[str],
+        recent_news: List[str],
         outreach_objective: str,
-        sources_mapping: dict = None
+        sources_mapping: Optional[dict] = None,
     ) -> dict:
-        """Generates a personalized cold email using Gemini."""
-        logger.info(f"Triggering Gemini cold email generation for company: {company_name}")
-        sources_mapping = sources_mapping or {}
-        
+        logger.info("Gemini cold email for %s", company_name)
+        sources = sources_mapping or {}
         prompt = f"""
-        You are an expert sales representative. Write a highly personalized cold outreach email for:
-        
-        Target Company: {company_name}
-        Company Summary: {summary}
-        Key Pain Points: {pain_points}
-        Buying Signals: {buying_signals}
-        Products/Services: {products}
-        Latest News/Context: {recent_news}
-        Outreach Objective: {outreach_objective}
-        
-        Source URLs mapping table: {sources_mapping}
-        
-        Requirements:
-        - The subject line must be catchy, relevant, personalized, and professional.
-        - The email body should be short (under 150 words), conversational, addressing a specific pain point or buying signal, highlighting how we can help, and must NOT sound generic or overly salesy.
-        - The CTA (Call to Action) must be clear, low-friction, and open-ended.
-        - Do NOT include placeholder fields (like [My Name] or [Your Company]). Use generic professional sign-offs.
-        - You MUST add inline citations like [1] or [2] inside the email body referencing facts derived from specific sources in the mapping table.
-        
-        CRITICAL: Return ONLY a valid JSON object matching the following structure. Do not include markdown code fences (like ```json), styling, or extra commentary.
-        
-        {{
-            "subject": "Personalized Email Subject",
-            "email": "Email body text containing inline citations...",
-            "cta": "Clear CTA line"
-        }}
-        """
-        
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(
-            None,
-            partial(
-                self.model.generate_content,
-                prompt,
-                generation_config={"response_mime_type": "application/json"}
-            )
-        )
-        
-        logger.info(f"Gemini cold email generation completed for: {company_name}")
-        result_text = response.text.strip()
-        
-        try:
-            res = json.loads(result_text)
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse Gemini email JSON output: {result_text}. Error: {e}")
-            cleaned = result_text.replace("```json", "").replace("```", "").strip()
-            res = json.loads(cleaned)
+You are an expert sales representative. Write a personalized cold email.
 
-        # Append bibliography to email body
-        if sources_mapping:
-            bib = "\n\nSources:\n" + "\n".join([f"[{k}] {v}" for k, v in sources_mapping.items()])
-            res["email"] = (res.get("email", "") or "") + bib
-            
-        return res
+Target company: {company_name}
+Summary: {summary}
+Pain points: {pain_points}
+Buying signals: {buying_signals}
+Products/Services: {products}
+Latest news: {recent_news}
+Objective: {outreach_objective}
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        reraise=True
-    )
+Source mapping table: {sources}
+
+Requirements:{EMAIL_RULES.format(max_words=150)}
+{CITATION_RULES}
+{JSON_ONLY}
+{{"subject": "...", "email": "...", "cta": "..."}}
+"""
+        result = await self._generate_json(prompt)
+        result["email"] = (result.get("email") or "") + format_bibliography(sources)
+        return result
+
     async def generate_follow_up_email(
         self,
         company_name: str,
         summary: str,
-        pain_points: list,
-        buying_signals: list,
+        pain_points: List[str],
+        buying_signals: List[str],
         prompt_template: str,
-        prior_messages: list,
-        reply_snippet: str = None,
-        sources_mapping: dict = None
+        prior_messages: List[dict],
+        reply_snippet: Optional[str] = None,
+        sources_mapping: Optional[dict] = None,
     ) -> dict:
-        """Generates a contextual, cited follow-up email using Gemini."""
-        logger.info(f"Triggering Gemini follow-up email generation for company: {company_name}")
-        sources_mapping = sources_mapping or {}
-        
-        prior_emails_text = ""
-        for i, msg in enumerate(prior_messages, 1):
-            prior_emails_text += f"\n--- Sent Email #{i} ---\nSubject: {msg.get('subject')}\nBody:\n{msg.get('body')}\n"
-            
-        reply_context = ""
-        if reply_snippet:
-            reply_context = f"\nNote: The prospect replied to our previous thread with: '{reply_snippet}'. Take this reply into account, but write a standard human follow-up to address their point or redirect to the objective (e.g. scheduling a demo)."
-
-        prompt = f"""
-        You are an expert sales representative. Write a highly personalized, contextual follow-up email for:
-        
-        Target Company: {company_name}
-        Company Summary: {summary}
-        Key Pain Points: {pain_points}
-        Buying Signals: {buying_signals}
-        
-        Prior messages in this conversation thread:{prior_emails_text}
-        {reply_context}
-        
-        Follow-up Step Prompt Template Guidelines:
-        {prompt_template}
-        
-        Source URLs mapping table: {sources_mapping}
-        
-        Requirements:
-        - The follow-up email must be threaded appropriately, keeping the conversation context of previous emails.
-        - The subject line must be relevant and consistent (usually replying to the same subject by prefixing with 'Re:' is standard, e.g. "Re: {prior_messages[0]['subject'] if prior_messages else 'GTM Outreach'}").
-        - The email body should be short (under 120 words), direct, and value-additive (referencing previous communications without sounding desperate, pushy, or repetitive).
-        - The CTA (Call to Action) must be clear, low-friction, and open-ended.
-        - Do NOT include placeholder fields (like [My Name] or [Your Company]). Use generic professional sign-offs.
-        - You MUST add inline citations like [1] or [2] inside the email body referencing facts derived from specific sources in the mapping table.
-        
-        CRITICAL: Return ONLY a valid JSON object matching the following structure. Do not include markdown code fences (like ```json), styling, or extra commentary.
-        
-        {{
-            "subject": "Follow-up Email Subject (e.g., Re: prior subject)",
-            "email": "Email body text containing inline citations...",
-            "cta": "Clear CTA line"
-        }}
-        """
-        
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(
-            None,
-            partial(
-                self.model.generate_content,
-                prompt,
-                generation_config={"response_mime_type": "application/json"}
-            )
+        logger.info("Gemini follow-up for %s", company_name)
+        sources = sources_mapping or {}
+        thread = "".join(
+            f"\n--- Sent email #{i} ---\nSubject: {m.get('subject')}\nBody:\n{m.get('body')}\n"
+            for i, m in enumerate(prior_messages, 1)
         )
-        
-        logger.info(f"Gemini follow-up email generation completed for: {company_name}")
-        result_text = response.text.strip()
-        
-        try:
-            res = json.loads(result_text)
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse Gemini follow-up email JSON output: {result_text}. Error: {e}")
-            cleaned = result_text.replace("```json", "").replace("```", "").strip()
-            res = json.loads(cleaned)
+        first_subject = prior_messages[0]["subject"] if prior_messages else "Quick follow-up"
+        reply_context = (
+            f"\nThe prospect replied: '{reply_snippet}'. Address their point or steer back to the objective."
+            if reply_snippet
+            else ""
+        )
+        prompt = f"""
+You are an expert sales representative. Write a follow-up email in an existing thread.
 
-        if sources_mapping:
-            bib = "\n\nSources:\n" + "\n".join([f"[{k}] {v}" for k, v in sources_mapping.items()])
-            res["email"] = (res.get("email", "") or "") + bib
-            
-        return res
+Target company: {company_name}
+Summary: {summary}
+Pain points: {pain_points}
+Buying signals: {buying_signals}
+
+Prior messages:{thread}
+{reply_context}
+
+Step guidelines:
+{prompt_template}
+
+Source mapping table: {sources}
+
+Requirements:
+- Keep the thread subject, e.g. "Re: {first_subject}".
+- Add new value; do not repeat earlier emails or sound pushy.{EMAIL_RULES.format(max_words=120)}
+{CITATION_RULES}
+{JSON_ONLY}
+{{"subject": "...", "email": "...", "cta": "..."}}
+"""
+        result = await self._generate_json(prompt)
+        result["email"] = (result.get("email") or "") + format_bibliography(sources)
+        return result
+
 
 llm_service = LLMService()

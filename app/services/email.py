@@ -1,59 +1,49 @@
 import logging
-import aiosmtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timezone
+from email.mime.text import MIMEText
+from email.utils import make_msgid
+
+import aiosmtplib
+
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+
 class GmailService:
     @property
     def is_configured(self) -> bool:
-        return bool(settings.GMAIL_USER and settings.GMAIL_APP_PASSWORD)
+        return settings.smtp_configured
 
     async def send_email(self, recipient_email: str, subject: str, body: str) -> dict:
-        """Sends an email using Gmail SMTP asynchronously."""
+        """Send a plain-text email via Gmail SMTP. Returns the Message-ID used for reply threading."""
         if not self.is_configured:
-            logger.info("Gmail credentials are not configured. Email delivery skipped.")
+            logger.info("SMTP not configured; email delivery skipped.")
             return {"status": "skipped", "message": "Gmail integration not configured"}
 
-        logger.info(f"Sending email via Gmail SMTP to {recipient_email}")
+        sender_domain = settings.GMAIL_USER.split("@")[-1] if "@" in settings.GMAIL_USER else "gtmworkflow.local"
+        msg_id = make_msgid(domain=sender_domain)
 
-        from email.utils import make_msgid
-
-        message = MIMEMultipart()
+        message = MIMEText(body, "plain", "utf-8")
         message["From"] = settings.GMAIL_USER
         message["To"] = recipient_email
         message["Subject"] = subject
-        
-        domain = "gtmworkflow.local"
-        if settings.GMAIL_USER and "@" in settings.GMAIL_USER:
-            domain = settings.GMAIL_USER.split("@")[-1]
-        msg_id = make_msgid(domain=domain)
         message["Message-ID"] = msg_id
-        
-        message.attach(MIMEText(body, "plain"))
 
         try:
-            smtp = aiosmtplib.SMTP(
+            await aiosmtplib.send(
+                message,
                 hostname="smtp.gmail.com",
                 port=465,
-                use_tls=True
+                use_tls=True,
+                username=settings.GMAIL_USER,
+                password=settings.GMAIL_APP_PASSWORD,
+                timeout=30,
             )
-            await smtp.connect()
-            await smtp.login(settings.GMAIL_USER, settings.GMAIL_APP_PASSWORD)
-            await smtp.send_message(message)
-            await smtp.quit()
-            
-            logger.info(f"Email sent successfully to {recipient_email}")
-            return {
-                "status": "sent",
-                "timestamp": datetime.now(timezone.utc),
-                "message_id": msg_id
-            }
+            logger.info("Email sent to %s", recipient_email)
+            return {"status": "sent", "timestamp": datetime.now(timezone.utc), "message_id": msg_id}
         except Exception as e:
-            logger.error(f"Failed to send email via Gmail SMTP: {e}")
+            logger.error("SMTP send to %s failed: %s", recipient_email, e)
             return {"status": "failed", "error": str(e)}
 
 

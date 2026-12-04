@@ -17,3 +17,7 @@ class BaseCRM(ABC):
     ) -> Dict[str, Any]:
         """Syncs the GTM profile, summary, and generated email to the CRM."""
         pass
+
+    async def trigger_event(self, event_type: str, company_data: dict, extra_data: dict = None) -> Dict[str, Any]:
+        """Lifecycle events (follow_up_sent, prospect_replied, ...). Optional for providers."""
+        return {"status": "skipped", "message": f"{self.name} does not handle events"}

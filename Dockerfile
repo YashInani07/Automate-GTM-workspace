@@ -1,20 +1,17 @@
-FROM python:3.13-slim
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
 
 WORKDIR /workspace
 
-# Install system dependencies needed for compiling dependencies (e.g. pg_config for psycopg2)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    libpq-dev \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY requirements.txt .
-
-RUN pip install --no-cache-dir --use-deprecated=legacy-resolver -r requirements.txt
+RUN pip install -r requirements.txt
 
 COPY . .
+RUN chmod +x start.sh && useradd --create-home appuser && chown -R appuser /workspace
+USER appuser
 
 EXPOSE 8000
-
 CMD ["./start.sh"]

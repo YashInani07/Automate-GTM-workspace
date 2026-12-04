@@ -18,5 +18,8 @@ async def create_enrichment(
     return db_obj
 
 async def get_enrichments_by_company(db: AsyncSession, company_id: int) -> List[CompanyEnrichment]:
-    result = await db.execute(select(CompanyEnrichment).where(CompanyEnrichment.company_id == company_id))
+    result = await db.execute(select(CompanyEnrichment)
+        .where(CompanyEnrichment.company_id == company_id)
+        .order_by(CompanyEnrichment.created_at.desc(), CompanyEnrichment.id.desc())
+    )
     return result.scalars().all()

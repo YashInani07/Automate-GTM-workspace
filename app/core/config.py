@@ -1,87 +1,91 @@
-import os
 import re
-from typing import Optional
+from typing import List, Optional
+
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-def clean_asyncpg_url(url_str: str) -> str:
-    if not isinstance(url_str, str):
-        return url_str
-    
-    if url_str.startswith("postgres://"):
-        url_str = url_str.replace("postgres://", "postgresql+asyncpg://", 1)
-    elif url_str.startswith("postgresql://"):
-        url_str = url_str.replace("postgresql://", "postgresql+asyncpg://", 1)
-    elif not url_str.startswith("postgresql+asyncpg://"):
-        url_str = "postgresql+asyncpg://" + url_str.split("://", 1)[-1]
-        
-    # Replace sslmode= with ssl= for asyncpg
-    if "sslmode=" in url_str:
-        url_str = url_str.replace("sslmode=", "ssl=")
 
-    # Strip channel_binding parameter as asyncpg does not accept channel_binding
-    url_str = re.sub(r'([?&])channel_binding=[^&]*&?', r'\1', url_str)
-    url_str = url_str.rstrip('?').rstrip('&')
-    return url_str
+def _swap_scheme(url: str, driver: str) -> str:
+    """Force a Postgres URL onto the given SQLAlchemy driver, e.g. 'asyncpg' or 'psycopg2'."""
+    rest = url.split("://", 1)[-1]
+    return f"postgresql+{driver}://{rest}"
 
-def clean_psycopg2_url(url_str: str) -> str:
-    if not isinstance(url_str, str):
-        return url_str
-    
-    if url_str.startswith("postgres://"):
-        url_str = url_str.replace("postgres://", "postgresql+psycopg2://", 1)
-    elif url_str.startswith("postgresql://"):
-        url_str = url_str.replace("postgresql://", "postgresql+psycopg2://", 1)
-    elif url_str.startswith("postgresql+asyncpg://"):
-        url_str = url_str.replace("postgresql+asyncpg://", "postgresql+psycopg2://", 1)
-    elif not url_str.startswith("postgresql+psycopg2://"):
-        url_str = "postgresql+psycopg2://" + url_str.split("://", 1)[-1]
 
-    if "ssl=" in url_str and "sslmode=" not in url_str:
-        url_str = url_str.replace("ssl=", "sslmode=")
-    return url_str
+def clean_asyncpg_url(url: str) -> str:
+    """Normalize any Postgres URL (Neon, Render, local) for SQLAlchemy + asyncpg."""
+    if not isinstance(url, str):
+        return url
+    url = _swap_scheme(url, "asyncpg")
+    # asyncpg uses `ssl=` instead of libpq's `sslmode=` and rejects `channel_binding`.
+    url = url.replace("sslmode=", "ssl=")
+    url = re.sub(r"([?&])channel_binding=[^&]*&?", r"\1", url)
+    return url.rstrip("?&")
+
+
+def clean_psycopg2_url(url: str) -> str:
+    """Normalize a Postgres URL for the sync psycopg2 driver (used by Alembic)."""
+    if not isinstance(url, str):
+        return url
+    url = _swap_scheme(url, "psycopg2")
+    if "ssl=" in url and "sslmode=" not in url:
+        url = url.replace("ssl=", "sslmode=")
+    return url
+
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "GTM Automated Workflow"
+    LOG_LEVEL: str = "INFO"
+
+    # Database
     DATABASE_URL: str
     DATABASE_URL_SYNC: Optional[str] = None
+
+    # External APIs
     JINA_API_KEY: str
     GEMINI_API_KEY: str
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+
+    # Outbound integrations
     ZAPIER_WEBHOOK_URL: Optional[str] = ""
     CRM_WEBHOOK_URL: Optional[str] = ""
+
+    # Email (SMTP send + IMAP reply detection)
     GMAIL_USER: Optional[str] = ""
     GMAIL_APP_PASSWORD: Optional[str] = ""
-    LOG_LEVEL: str = "INFO"
-    CELERY_BROKER_URL: str = "redis://redis:6379/0"
-    CELERY_RESULT_BACKEND: str = "redis://redis:6379/0"
-
-    @field_validator("DATABASE_URL", mode="before")
-    @classmethod
-    def assemble_db_url(cls, v: str) -> str:
-        return clean_asyncpg_url(v)
-
-    @model_validator(mode="after")
-    def assemble_sync_db_url(self) -> "Settings":
-        # Always use DATABASE_URL to derive DATABASE_URL_SYNC if DATABASE_URL_SYNC is missing or points to old database
-        if not self.DATABASE_URL_SYNC or "gtm-db" in self.DATABASE_URL_SYNC or "dpg-" in self.DATABASE_URL_SYNC:
-            self.DATABASE_URL_SYNC = clean_psycopg2_url(self.DATABASE_URL)
-        else:
-            self.DATABASE_URL_SYNC = clean_psycopg2_url(self.DATABASE_URL_SYNC)
-        return self
-
     IMAP_HOST: str = "imap.gmail.com"
     IMAP_PORT: int = 993
     IMAP_USER: Optional[str] = ""
     IMAP_PASSWORD: Optional[str] = ""
     REPLY_POLL_INTERVAL_MINUTES: int = 5
 
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore"
-    )
+    # Background jobs
+    CELERY_BROKER_URL: str = "redis://redis:6379/0"
+    CELERY_RESULT_BACKEND: str = "redis://redis:6379/0"
+
+    # API hardening
+    CORS_ORIGINS: List[str] = ["*"]
+    ENRICH_RATE_LIMIT: str = "10/minute"
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def _normalize_async_url(cls, v: str) -> str:
+        return clean_asyncpg_url(v)
+
+    @model_validator(mode="after")
+    def _derive_sync_url(self) -> "Settings":
+        # Alembic needs a sync driver; derive it from DATABASE_URL unless set explicitly.
+        self.DATABASE_URL_SYNC = clean_psycopg2_url(self.DATABASE_URL_SYNC or self.DATABASE_URL)
+        return self
+
+    @property
+    def smtp_configured(self) -> bool:
+        return bool(self.GMAIL_USER and self.GMAIL_APP_PASSWORD)
+
+    @property
+    def imap_configured(self) -> bool:
+        return bool(self.IMAP_USER and self.IMAP_PASSWORD)
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
 
 settings = Settings()
-
-
-

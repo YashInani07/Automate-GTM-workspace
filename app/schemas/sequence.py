@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from typing import Optional, List
 from datetime import datetime
 
@@ -21,8 +21,7 @@ class SequenceStepResponse(BaseModel):
     auto_send: bool
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class SequenceCreate(BaseModel):
@@ -53,8 +52,7 @@ class SequenceResponse(BaseModel):
     updated_at: datetime
     steps: List[SequenceStepResponse] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class EnrollmentCreate(BaseModel):
@@ -79,8 +77,7 @@ class OutreachMessageResponse(BaseModel):
     error_message: Optional[str] = None
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ReplyEventResponse(BaseModel):
@@ -91,8 +88,7 @@ class ReplyEventResponse(BaseModel):
     snippet: str
     detected_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class EnrollmentResponse(BaseModel):
@@ -107,5 +103,4 @@ class EnrollmentResponse(BaseModel):
     messages: List[OutreachMessageResponse] = Field(default_factory=list)
     reply_events: List[ReplyEventResponse] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

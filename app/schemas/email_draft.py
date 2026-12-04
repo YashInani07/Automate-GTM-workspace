@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 from datetime import datetime
 
@@ -14,8 +14,7 @@ class EmailDraftResponse(BaseModel):
     error_message: Optional[str] = None
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class EmailSendRequest(BaseModel):
     draft_only: bool = Field(True, description="If True, only generates email and saves to DB. If False, generates and sends immediately.")
@@ -24,3 +23,7 @@ class EmailSendRequest(BaseModel):
     sequence_id: Optional[int] = Field(None, description="Optional sequence ID to auto-enroll company after enrichment")
     contact_email: Optional[str] = Field(None, description="Optional contact email for outreach")
 
+
+
+class SendDraftRequest(BaseModel):
+    recipient_email: Optional[str] = Field(None, description="Override recipient; defaults to the company contact")
